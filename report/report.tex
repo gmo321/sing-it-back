@@ -1,0 +1,370 @@
+\documentclass[11pt]{article}
+% Final report, ACL style. Compile in Overleaf with the ACL template files (acl.sty, acl_natbib.bst),
+% custom.bib, and the figures in figures/ (copied from project/results/).
+% Page limit: 8 pages, not counting references.
+\usepackage[final]{acl}
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit}
+
+\title{Sing It Back: Training-Time vs.\ Decoding-Time Constraints\\for Melody-to-Lyrics Generation}
+\author{Gloria Mo \\
+  Simon Fraser University \\
+  8888 University Drive, Burnaby, BC \\
+  \texttt{gma89@sfu.ca} \\\And
+  Marjan Hassanzadehjahromi \\
+  Simon Fraser University \\
+  8888 University Drive, Burnaby, BC \\
+  \texttt{mha247@sfu.ca} \\}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A lyric written for a melody must be singable: one syllable per note, words that do not run across a rest, and stressed syllables on long notes. We ask \emph{where} these rules should be enforced. Keeping one small model (Qwen3-0.6B-Base with LoRA), one training set of 21,726 lyric--melody couplets and one set of rules fixed, we compare four systems: no rules (Plain), the rules written into the model's input during training (Training-time), a rule checker inside beam search (Decoding-time), and both together. A prompted Qwen3-8B model is a larger-model baseline. On 500 test couplets, the rule checker gets every syllable count and every pause right and puts stressed syllables on 80.9\% of long notes (Plain: 14.0\%, 81.7\% and 40.7\%; prompted Qwen3-8B: 22.3\% count accuracy). Training-time raises count accuracy to 75.9\% but does not learn the pauses, and, contrary to our hypothesis, it is not significantly more fluent than the rule checker. Combining both meets the rules best but is the least fluent. Finally, a model shown only the raw note lengths gets the syllable count right more often than a model told the count (83.3\% against 75.9\%), but learns neither stress nor pauses.
+\end{abstract}
+
+%=====================================================================
+\section{Introduction}
+%=====================================================================
+Songwriters often write the melody first and the words second. The words then have to \emph{fit}: each note carries one syllable, a word should not be split by a rest, and stressed syllables sound natural on long notes \citep{nichols2009relationships}. Language models are not built for this. They work with subword tokens rather than syllables, so they cannot easily count syllables or know where stress falls. Even a prompted 8-billion-parameter model that is told the exact syllable count gets it right on only 22\% of our test lines.
+
+Prior work enforces these musical rules in two different places. Some systems teach the model the rules during training \citep{ou-etal-2023-songs,ou2025jointlearningwordingformatting}; others keep a general model and steer it while it generates \citep{tian-etal-2023-unsupervised}. These systems use different data, models and rule definitions, so their results cannot tell us which choice is better. \textbf{The aspect we chose to improve is this missing controlled comparison.} We keep the model, the training data and the rules fixed and change only where the rules enter. We chose it because every practitioner building such a system faces this decision, it fits a small compute budget, and it gives clear, testable questions:
+
+\begin{itemize}
+\item \textbf{RQ1.} Which balances rule satisfaction and fluency best: training-time, decoding-time or both? We expected decoding-time to meet the rules more often (H1), training-time to be more fluent (H2), and the combination to be best overall (H3).
+\item \textbf{RQ2.} Can a model trained on raw note--lyric pairs learn the rules without being told them?
+\end{itemize}
+
+Our contributions are: (1) a data pipeline that turns the corpus of \citet{yu2021conditional} into 25,756 clean two-line couplets with rules derived from the melody; (2) a rule checker for beam search that enforces syllable count and pauses exactly and treats stress as a soft preference; (3) a controlled comparison of four strategies and two baselines with significance tests; and (4) an error analysis showing where each strategy fails.
+
+%=====================================================================
+\section{Related Work}
+%=====================================================================
+\paragraph{Melody-to-lyrics generation.} Early work trained melody-conditioned language models on aligned data \citep{watanabe-etal-2018-melody}, and SongMASS \citep{sheng2021songmass} learns the lyric--melody alignment with pre-training. The corpus of \citet{yu2021conditional}, which we use, aligns each syllable of a lyric with a note. \citet{nichols2009relationships} show that stressed syllables in popular music tend to fall on longer notes, which motivates our stress rule.
+
+\paragraph{Decoding-time control.} LYRA \citep{tian-etal-2023-unsupervised} fine-tunes GPT-2 on lyrics with each line's syllable count in the input, and at generation time down-weights words whose stress does not match the note lengths; forcing stress strictly hurt the coherence of its lyrics. Its code is not public, so we re-implement the idea ourselves. Our checker makes syllable count and pauses hard rules inside beam search, in the spirit of constrained decoding \citep{hokamp-liu-2017-lexically}, and keeps stress soft.
+
+\paragraph{Training-time control.} For song translation, \citet{ou-etal-2023-songs} introduce the pause rule and find that putting the rules in the model's input during training works better than biasing the decoder. \citet{ou2025jointlearningwordingformatting} add training objectives for stress and word placement and improve syllable-count accuracy by 21.4 points. To our knowledge no melody-to-lyrics work compares the two approaches under the same model, data and rules, which is what we do.
+
+%=====================================================================
+\section{Approach}
+\label{sec:approach}
+%=====================================================================
+
+\subsection{Task and rules}
+\label{sec:spec}
+The input is a two-line melody and one or two keywords; the output is a two-line lyric (a couplet). Each note has a pitch, a duration and the length of the rest before it. From each melody line $\ell$ we derive a short \emph{specification} $S_\ell=(N_\ell, L_\ell, W_\ell)$: the number of notes $N_\ell$, the positions of the \emph{long} notes $L_\ell$ (notes longer than the line's median note), and the positions $W_\ell$ that follow a rest of at least one beat, where a new word must start. The rules are:
+
+\begin{description}
+\item[R0] every word is in the CMU Pronouncing Dictionary \citep{cmudict}, which gives its syllables and stress;
+\item[R1] line $\ell$ has exactly $N_\ell$ syllables, one per note;
+\item[R2] a new word starts at every position in $W_\ell$, so no word is sung across a rest;
+\item[R3] (soft) long notes carry stressed syllables.
+\end{description}
+
+R3 is soft because real songs break it often: only half of the long notes in our test lyrics carry a stressed syllable (Section~\ref{sec:data}).
+
+\subsection{Model and systems}
+All our own systems use \texttt{Qwen3-0.6B-Base} \citep{qwen3} fine-tuned with LoRA \citep{hu2022lora}, a method that trains small low-rank matrices added to the frozen model (rank 16). The model reads a short text prompt and learns to write the target couplet. The systems differ only in the prompt and in how the output is decoded (Figure~\ref{fig:systems}, Table~\ref{tab:systems}):
+
+\begin{itemize}
+\item \textbf{Plain} sees only the keywords, e.g.\ \texttt{keywords: made, now}.
+\item \textbf{Training-time} also sees the specification as text, e.g.\ \texttt{line 1: 6 syllables, stress at 1 2 4, word starts at 2}.
+\item \textbf{Decoding-time} uses the Plain model, with the rule checker added to beam search.
+\item \textbf{Both} uses the Training-time model with the rule checker.
+\item \textbf{Note--lyric pair} (RQ2) sees each note's length and the rest before it (\texttt{line 1 notes: 1 0.5 r1 2 \dots}) and must work out the rules itself.
+\end{itemize}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize,
+  box/.style={draw, rounded corners=2pt, align=center, minimum height=0.8cm, inner sep=2pt},
+  arr/.style={-{Latex[length=2mm]}, thick}]
+\node[box, minimum width=1.6cm] (kw) {keywords};
+\node[box, below=0.35cm of kw, minimum width=1.6cm, fill=blue!10] (spec) {specification\\(as text)};
+\node[box, right=0.3cm of kw, yshift=-0.6cm, minimum width=1.7cm, minimum height=1.6cm] (lm) {Qwen3-0.6B\\+ LoRA};
+\node[box, right=0.3cm of lm, minimum width=1.9cm, minimum height=1.6cm, fill=orange!15] (beam) {beam search\\+ rule checker\\(R0--R3)};
+\node[box, right=0.2cm of beam, minimum width=1.0cm] (out) {lyric};
+\node[box, below=0.55cm of beam, minimum width=1.9cm, fill=gray!10] (melody) {melody $\to$ spec.};
+\draw[arr] (kw.east) -- (lm.west |- kw.east);
+\draw[arr, dashed] (spec.east) -- (lm.west |- spec.east);
+\draw[arr] (lm) -- (beam);
+\draw[arr] (beam) -- (out);
+\draw[arr, dashed] (melody) -- (beam);
+\node[below=0.08cm of spec, align=center, text width=2.3cm] {\scriptsize dashed = only in\\Training-time / Both};
+\node[below=0.02cm of melody, align=center, text width=3.3cm] {\scriptsize dashed = only in\\Decoding-time / Both};
+\end{tikzpicture}
+\caption{The shared pipeline. Training-time adds the specification to the prompt; Decoding-time adds the rule checker to beam search; Both does both; Plain does neither.}
+\label{fig:systems}
+\end{figure}
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lll@{}}
+\toprule
+System & Prompt & Decoding \\
+\midrule
+Plain & keywords & beam \\
+Training-time & keywords + spec. & beam \\
+Decoding-time & keywords & beam + checker \\
+Both & keywords + spec. & beam + checker \\
+Note--lyric pair & keywords + notes & beam \\
+Prompted Qwen3-8B & instructions + spec. & sampling \\
+\bottomrule
+\end{tabular}
+\caption{Compared systems. The first five share the model, training data and beam search, so each comparison changes one thing.}
+\label{tab:systems}
+\end{table}
+
+\paragraph{Training-time specification.} The alignment between notes and syllables in the corpus is noisy, so a specification taken from the melody sometimes contradicts the lyric it is paired with, which would teach the model to ignore it. For training we therefore take the specification from the real lyric (its syllable count, stressed syllables and word starts). To make the model cope with incomplete specifications, we always keep the count but randomly hide half of the stress positions and 70\% of the word starts. At test time the specification always comes from the melody.
+
+\subsection{The rule checker}
+\label{sec:checker}
+Every system decodes with our own beam search, which keeps the 8 best partial lyrics at each step. For Decoding-time and Both, each candidate next token is checked against the rules, and candidates that break R0--R2 are dropped: a word not in the dictionary, a line with too many or too few syllables, or a word that would cross a rest. To avoid wasting the beam on words that can never fit, the checker also looks ahead: for an unfinished word, it knows the fewest syllables any dictionary word with that beginning can have, and drops the candidate as soon as even that would overflow the line.
+
+Stress (R3) is a penalty rather than a rule. Each unstressed syllable on a long note multiplies the candidate's probability by a factor $\alpha$:
+\[
+\operatorname{score}(y) = \log p(y \mid x) + v(y)\log\alpha ,
+\]
+where $v(y)$ is the number of such violations. $\alpha=1$ ignores stress and $\alpha=0$ makes it a hard rule. We fixed the selection rule before tuning: on 200 development couplets, choose the $\alpha$ with the highest stress rate whose median perplexity is at most 1.25 times that with $\alpha=1$. This chose $\alpha=0.01$. If no candidate finishes, the search restarts once with stress ignored and a larger beam; this happened on 10 of 500 test couplets, and no output ever fell back to unconstrained decoding.
+
+\subsection{Prompted baseline}
+The larger baseline is \texttt{Qwen3-8B} \citep{qwen3} loaded in 4 bits and not fine-tuned. Its instructions give the keywords and the full specification in plain English (``Line 1 must have exactly 6 syllables, with stressed syllables at positions 1, 2 and 4\dots''), with three worked examples.
+
+%=====================================================================
+\section{Experiments}
+\label{sec:experiments}
+%=====================================================================
+
+\subsection{Data}
+\label{sec:data}
+We use the lyric--melody corpus of \citet{yu2021conditional}, in which each syllable of an English pop-song lyric is aligned with a MIDI note. The alignment is noisy, so we keep a line only if its two versions in the corpus (syllable-level and word-level) agree exactly, and only if every word's dictionary syllable count matches its number of notes. Two consecutive kept lines of a song form a couplet. We split by song title so that versions of the same song never appear in two splits, and remove development and test couplets whose text also appears in training (Table~\ref{tab:data}). The one or two keywords for each couplet are content words sampled from its real lyric; the most frequent is \emph{love}. All results are on fixed subsets of 200 development (\texttt{dev200}) and 500 test (\texttt{test500}) couplets.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Step & Count & Share \\
+\midrule
+Songs read & 7,489 & -- \\
+Lines & 317,855 & -- \\
+Clean lines & 72,756 & 22.9\% \\
+\quad also matching the dictionary & 63,265 & -- \\
+Final couplets & 25,756 & 100\% \\
+\quad Train & 21,726 & 84\% \\
+\quad Development & 1,928 & 8\% \\
+\quad Test & 2,102 & 8\% \\
+\bottomrule
+\end{tabular}
+\caption{Data processing. 1,493 development and test couplets that repeat an earlier lyric were removed.}
+\label{tab:data}
+\end{table}
+
+\paragraph{What is interesting about the data.} The lines are short (median 6 notes), and about half of all notes are exactly the median length, so they count as neither long nor short. Most importantly, \emph{real lyrics follow our rules only loosely}: in \texttt{test500}, only 50.1\% of long notes carry a stressed syllable (10.9 points more than short notes), and 82.9\% of rests fall between words. The rules describe a tendency of real songs, not a law. The strict filtering (only 22.9\% of lines kept) is a consequence of the noisy alignment.
+
+\subsection{Implementation}
+\label{sec:implementation}
+All code is in Python and was written by us for this project, in the \texttt{project/} directory of our repository: data processing, the specifications and masking, prompts, LoRA training, the rule checker and beam search, the prompted baseline, all metrics, significance tests and analysis. We did not use any homework code directly but took inspiration from the concepts learned, such as beam search and LoRA training. The notebook \texttt{project.ipynb} walks through the data, the rule checker and all results.
+
+\paragraph{Code, models and data we did not write.} We use PyTorch, Hugging Face \texttt{transformers}, \texttt{accelerate}, \texttt{peft} (for LoRA), \texttt{bitsandbytes} (4-bit loading), NumPy and Matplotlib. Our beam search does not use the library's \texttt{generate} function. External models: Qwen3-0.6B-Base and Qwen3-8B \citep{qwen3}, and GPT-2 large \citep{radford2019language} for perplexity. External data: the corpus of \citet{yu2021conditional} and CMUdict \citep{cmudict}. We follow LYRA's idea of stress guidance \citep{tian-etal-2023-unsupervised} but not its code. We used an AI assistant to help create the slides of our video presentation.
+
+\paragraph{Hardware and training.} All experiments ran on an SFU CSIL Linux machine with one NVIDIA RTX 4090 GPU. Each of the three adapters (Plain, Training-time, Note--lyric pair) was trained for 3 epochs with the same settings (batch size 16, learning rate $2\times10^{-4}$) in about 11 minutes.\footnote{The trained adapters are available at \url{https://drive.google.com/drive/folders/1hKO9OiYrnykyZ9YGIPRHvSGkUkSqYBh9?usp=sharing}.} All three overfit after the first epoch; we kept the final checkpoint for every adapter so the comparison stays fair. Decoding takes about half a second per couplet, and the rule checker adds only 8--15\% to that time.
+
+\subsection{Evaluation}
+\label{sec:evaluation}
+Every output is scored against the specification of its melody. We split each generated line into syllables with CMUdict and match them to the notes from left to right.
+
+\begin{itemize}
+\item \textbf{Count accuracy}: share of lines with exactly the right number of syllables.
+\item \textbf{LSR} (long-note stress rate): share of long notes with a stressed syllable. \textbf{Lift}: LSR minus the same rate on short notes; it is positive if a system prefers stress on long notes rather than stressing everything.
+\item \textbf{BR} (boundary recall): share of rests followed by a new word.
+\item \textbf{Fluency}: median perplexity (PPL) under GPT-2 large, a model none of our systems is built on, so it does not favour any of them.
+\item \textbf{Text quality}: repetition, filler words (\emph{oh}, \emph{yeah}), and keyword coverage.
+\end{itemize}
+
+The real (gold) lyrics are scored the same way as a reference. For significance we use a paired bootstrap over the 500 test couplets \citep{koehn-2004-statistical} with 1,000 resamples. Since we planned 42 tests, every difference we call significant has $p<0.005$.
+
+\subsection{Methods being compared}
+For RQ1 we compare Plain, Training-time, Decoding-time and Both. For RQ2 we compare the Note--lyric pair model with Plain and Training-time. The baselines are Plain (the same model without rules) and the prompted Qwen3-8B (a 13 times larger model told the rules). All fine-tuned systems use the same beam search and random seed; only $\alpha$ was tuned.
+
+\subsection{Results}
+\label{sec:results}
+
+\begin{table*}[t]
+\centering\small
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+ & \multicolumn{4}{c}{Rules} & \multicolumn{4}{c}{Fluency and text quality} \\
+\cmidrule(lr){2-5}\cmidrule(l){6-9}
+System & Count$\uparrow$ & LSR & Lift & BR$\uparrow$ & PPL$\downarrow$ & Repetition$\downarrow$ & Filler & Keywords$\uparrow$ \\
+\midrule
+Gold lyrics (reference) & 100.0 & 50.1 & +10.9 & 82.9 & 275.1 & 0.100 & 1.0 & 100.0 \\
+\midrule
+Plain & 14.0 & 40.7 & $-$0.3 & 81.7 & \textbf{128.8} & 0.235 & 0.5 & 94.3 \\
+Training-time & 75.9 & 53.1 & +14.5 & 82.3 & 152.3 & 0.201 & 1.9 & 93.4 \\
+Decoding-time & \textbf{100.0} & 80.9 & +48.7 & \textbf{100.0} & 165.9 & 0.183 & 3.7 & 88.2 \\
+Both & \textbf{100.0} & 89.7 & +56.7 & \textbf{100.0} & 189.1 & 0.190 & 4.4 & 89.9 \\
+Note--lyric pair & 83.3 & 42.9 & +1.4 & 83.8 & 141.8 & 0.205 & 1.0 & \textbf{94.5} \\
+\midrule
+Prompted Qwen3-8B & 22.3 & 51.8 & $-$2.1 & 80.7 & 263.8 & \textbf{0.072} & 0.0 & 90.1 \\
+\bottomrule
+\end{tabular}
+\caption{Results on \texttt{test500}. Count, LSR, BR, filler and keyword coverage in \%; lift in percentage points; PPL is the median GPT-2-large perplexity. LSR and lift are best near the gold value, not as high as possible (Section~\ref{sec:rq1}).}
+\label{tab:main}
+\end{table*}
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Difference (A $-$ B) & Count & LSR & BR & log PPL \\
+\midrule
+Decoding $-$ Plain & $+86.0^*$ & $+40.2^*$ & $+18.3^*$ & $+0.23^*$ \\
+Training $-$ Plain & $+61.9^*$ & $+12.4^*$ & $+0.7$\phantom{$^*$} & $+0.20^*$ \\
+Both $-$ Decoding & $0.0$\phantom{$^*$} & $+8.8^*$ & $0.0$\phantom{$^*$} & $+0.15^*$ \\
+Training $-$ Decoding & $-24.1^*$ & $-27.8^*$ & $-17.7^*$ & $-0.03$\phantom{$^*$} \\
+\midrule
+Notes $-$ Plain & $+69.3^*$ & $+2.1$\phantom{$^*$} & $+2.1$\phantom{$^*$} & $+0.14$\phantom{$^*$} \\
+Notes $-$ Training & $+7.4^*$ & $-10.3^*$ & $+1.4$\phantom{$^*$} & $-0.06$\phantom{$^*$} \\
+\bottomrule
+\end{tabular}
+\caption{Selected significance tests (paired bootstrap). Top: RQ1; bottom: RQ2 (Notes = Note--lyric pair). Count, LSR and BR in points; a higher log PPL means less fluent. $^*$\,$p<0.001$; unmarked: $p>0.005$, not significant.}
+\label{tab:sig}
+\end{table}
+
+\subsubsection{RQ1: where to enforce the rules}
+\label{sec:rq1}
+\paragraph{Did we improve over the baselines? Yes, on every rule.} Plain, fine-tuned on lyrics but given no rules, gets the syllable count right on only 14.0\% of lines and puts stress on long notes no more often than on short ones. The prompted Qwen3-8B, although told the exact count, does only a little better (22.3\%): its lines are too long about as often as too short, so it writes lines of a typical length rather than the requested one. Every system with rules beats both baselines on count accuracy and stress ($p<0.001$).
+
+\paragraph{H1, decoding-time meets the rules more often: supported.} The rule checker guarantees the correct count and a word break at every rest, and its stress penalty raises LSR from 40.7\% to 80.9\%. Training-time is well behind on all three rules.
+
+\paragraph{H2, training-time is more fluent: not supported.} Both ways of adding the rules cost a similar amount of fluency compared with Plain, and the difference between them is not significant. What Training-time keeps better is the \emph{content}: its keyword coverage stays at Plain's level (93.4\%), while the checker lowers it to 88.2\%, because a keyword must also fit the syllable slots.
+
+\paragraph{Training teaches the length but not the pauses.} Training-time's count accuracy (75.9\%) is far above Plain's, and its misses are small (usually one syllable too many). Yet its boundary recall is no better than Plain's, even though word starts were in its prompts. Two reasons are likely. About 80\% of rests fall between words by chance in these short-word lyrics, which is the level every unconstrained system reaches, gold included. And our masking kept only 30\% of word starts in each training prompt, so the signal was weak.
+
+\paragraph{H3, the combination is best overall: mixed.} Both meets the rules best (the highest LSR, 89.7\%), but it is the least fluent fine-tuned system. The stress-penalty sweep on the development set (Figure~\ref{fig:alpha}) explains why. Lowering $\alpha$ trades fluency for stress in both systems: for Decoding-time, LSR rises from 44.5\% at $\alpha=1$ to 89.1\% at $\alpha=0$ while median perplexity rises from 140 to 188. Without the penalty ($\alpha=1$), Both is already as fluent as Decoding-time (perplexity 135 against 140) and already stresses more long notes (52.7\%) than real songs do (50.1\%). Our selection rule then picks $\alpha=0.01$, which pushes the stress rate to about 90\%, far beyond real lyrics. So Both pays for over-satisfying a rule that real songs follow only half the time; with a gentler $\alpha=0.5$, Both would still stress 65.3\% of long notes with no loss of fluency (perplexity 134).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/alpha_sweep}
+\caption{Stress-penalty sweep on \texttt{dev200}: long-note stress rate (LSR) against median perplexity for $\alpha\in\{1, 0.5, 0.1, 0.01, 0\}$. Lower $\alpha$ stresses more long notes at a cost in fluency. We chose $\alpha=0.01$ with a rule fixed before the sweep; real lyrics stress about 50\% of long notes.}
+\label{fig:alpha}
+\end{figure}
+
+\paragraph{Low perplexity is not the same as a good lyric.} Plain has the lowest perplexity (128.8) and the real lyrics one of the highest (275.1). Plain is predictable partly because it repeats itself: its second line copies the first in 134 of 500 couplets, and it sometimes reproduces famous lyrics. The rule checker \emph{reduces} repetition, because a copied line rarely fits the second line's melody. We therefore read perplexity together with repetition and the examples.
+
+\subsubsection{RQ2: learning the rules from raw notes}
+\label{sec:rq2}
+\paragraph{The length can be learned, even better than from an explicit count.} The Note--lyric pair model never sees the rules, only the note lengths and rests. Still, it gets the syllable count right on 83.3\% of lines, far above Plain and, surprisingly, 7.4 points \emph{above} Training-time, whose prompt states the count ($p<0.001$). A likely reason is the input format: the notes prompt lists one item per note, so the model can produce one syllable for each, while Training-time has to turn a single number into a line of that length, which requires counting syllables across subword tokens.
+
+\paragraph{Stress and pauses are not learned.} Its stress rate (42.9\%) is no different from Plain's, and its boundary recall stays at the chance level, although the rests are in its prompt. Note lengths alone are a weak signal for stress: a note is ``long'' only compared with its neighbours, and the model would have to learn this and the stress pattern of every word from about 22,000 examples. Its fluency and keyword use are close to Plain's, and it copies line 1 much less often (62 of 500 couplets). So the answer to RQ2 is \emph{partly}: the model learns the length from raw notes, but not stress or pauses.
+
+\subsubsection{Error analysis}
+\label{sec:errors}
+We split \texttt{test500} by melody length and by number of rests, and read 20 random outputs per system.
+
+\paragraph{Longer melodies make the count harder.} Every system without the checker loses count accuracy on longer melodies (Figure~\ref{fig:length}): Training-time falls from 81.3\% to 64.1\%, Plain from 18.2\% to 6.2\%. The Note--lyric pair model loses the least (85.3\% to 78.1\%). The number of rests, by contrast, has almost no effect on count accuracy (Training-time stays between 73.8\% and 77.2\% in every group).
+
+\paragraph{More pauses do not change pause accuracy, but they cost keywords.} Figure~\ref{fig:pauses} shows boundary recall by the number of rests in the couplet. Every system without the checker, including the real lyrics, places about 78--86\% of rests between words in every group, which is the chance level discussed in Section~\ref{sec:rq1}; only the checker reaches 100\%. The cost of this guarantee shows up in the keywords instead: with more rests there are fewer places where a keyword fits, and Decoding-time's keyword coverage falls from 92.8\% on couplets without a rest to 82.5\% on couplets with three or more (Both: 94.7\% to 83.3\%), while Plain stays at 93--96\%.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/breakdown_pauses_br}
+\caption{Boundary recall (share of rests followed by a new word) by the number of rests in the couplet, on \texttt{test500}. Couplets with no rest have no value. Only the systems with the rule checker are above the roughly 80\% that every other system, including the real lyrics, reaches.}
+\label{fig:pauses}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/breakdown_length_count_acc.pdf}
+\caption{Syllable-count accuracy by melody length (notes in the couplet) on \texttt{test500}. Decoding-time and Both are at 100\% in every group.}
+\label{fig:length}
+\end{figure}
+
+\paragraph{The checker's fluency cost falls on short melodies.} Comparing each couplet with and without the checker, perplexity with the checker is 2.37 times higher on melodies of at most 10 notes, about the same on 11--13 notes, and actually \emph{lower} on longer melodies. On a short melody the checker must cut Plain's usual line down to a few syllables, giving fragments such as ``kinds of things''; on a long melody it makes Plain fill the line instead of stopping early. For Both against Training-time the ratio is 1.00: a model that has seen the specification already writes close to the right length, so the checker costs almost nothing.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/couplet_score.pdf}
+\caption{A test melody with two lyrics: the output of our Decoding-time system (top row) and the original song lyric (bottom row, italics). Each note gets exactly one syllable. }
+\label{fig:score}
+\end{figure*}
+
+\paragraph{Where the errors go.} Table~\ref{tab:examples} shows one test couplet, and Figure~\ref{fig:score} shows a Decoding-time couplet under its melody. With the checker, count and pause errors disappear and the errors move to the wording: padding with fillers (``oh oh oh baby''), lines cut off mid-thought, or counting words. Filler words rise from 0.5\% (Plain) to 3.7\% (Decoding-time) and 4.4\% (Both). Still, Decoding-time had the most clean outputs in our sample (10 of 20, against 4 for Training-time and none for Plain or the prompted model). In an earlier reading of 30 Decoding-time development outputs, we judged 23 singable and 29 on topic.
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}p{1.6cm}p{5.6cm}@{}}
+\toprule
+\multicolumn{2}{@{}l}{Keywords \emph{made, now}; lines of 6 and 6 notes} \\
+\midrule
+Plain & you made me change my mind and do what / you did to me now i have to do is \hfill (9, 10) \\
+Training & made a better place now / made a better place now \hfill (6, 6) \\
+Decoding & made by the love you give / now i know why you cry \hfill (6, 6) \\
+Both & made by the stars tonight / now the world turns so fast \hfill (6, 6) \\
+Notes & you made my dreams come true / now you took my heart away \hfill (6, 7) \\
+Prompted & made now is the time / to face what's true \hfill (5, 4) \\
+\bottomrule
+\end{tabular}
+\caption{Outputs for one test couplet, with syllable counts. Training-time gets the length right but repeats line 1, a common failure without the checker.}
+\label{tab:examples}
+\end{table}
+
+%=====================================================================
+\section{Conclusion}
+%=====================================================================
+\paragraph{What we learned.} Where the rules are enforced decides \emph{which} rules are met more than how fluent the result is. A rule checker in beam search is the only method we found that guarantees the syllable count and pauses, at little extra decoding time. Training-time conditioning teaches a small model the length well but not the pauses, and it is not significantly more fluent than the checker. How the melody is shown to the model matters: raw note lengths taught the length even better than an explicit count, but no input we tried taught stress or pauses without the checker. Neither a 13 times larger prompted model nor fine-tuning alone follows the musical structure. Finally, perplexity alone is a poor guide: the most predictable system was the one that repeats itself most.
+
+\paragraph{What could be fixed.} (1) The stress penalty should match real songs: it now stresses about 90\% of long notes where songs stress 50\%, and a gentler setting would likely recover most of Both's fluency. (2) The checker only allows dictionary words and can pad lines with fillers; penalising fillers and repeated lines would fix the most common remaining errors. (3) All adapters overfit after one epoch, so early stopping would likely help. (4) Keeping more word starts in the training prompts could teach the pauses.
+
+\paragraph{What we did not have time for.} A human evaluation of singability, ideally by singing the lyrics to the melody, is the most important missing piece. Our sing-along demo, which plays the melody and highlights each syllable as its note sounds, could support such an evaluation. We also planned rhyme between the two lines and several random seeds per system. Two natural next experiments follow from RQ2: combining the raw-notes input with the rule checker, and adding pitch to the notes prompt, which may help with stress.
+
+%=====================================================================
+\section*{Breakdown of Contributions}
+%=====================================================================
+\paragraph{Gloria Mo}
+\begin{itemize}
+\item Data pipeline: cleaning, couplets, splits and keywords
+\item Rule specifications and training-time masking
+\item Rule checker (dictionary lookup, lookahead and stress penalty)
+\item Trained the Training-time and Note--lyric pair models and ran the final test experiments
+\item Significance tests, stress-penalty tuning, error analysis and results tables
+\item Project notebook and submission packaging
+\end{itemize}
+
+\paragraph{Marjan Hassanzadehjahromi}
+\begin{itemize}
+\item Project setup and CSIL server configuration
+\item Model loading, prompts and the LoRA training loop; trained the Plain model
+\item Prompted Qwen3-8B baseline
+\item Beam search and its connection to the rule checker
+\item Evaluation metrics (syllables, stress, pauses, perplexity, text quality)
+\item Sing-along demo (karaoke highlighting visual and audio)
+\end{itemize}
+
+\paragraph{Together}
+\begin{itemize}
+\item Project design and research questions
+\item Reading and checking outputs
+\item Milestone and final reports, slides and presentation
+\end{itemize}
+
+\bibliography{custom}
+
+\end{document}

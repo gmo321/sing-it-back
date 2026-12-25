@@ -1,0 +1,2 @@
+2026-11-30 12:44:35,445 INFO singback.decode.run: system=notes couplets=500 adapter_dir=/home/gma89/sfuhome/nlpclass-1261-g-BigDataSmallTalk/project/runs/train_notes/adapter decode={'method': 'beam', 'constraints': False, 'alpha': None, 'beam': 8, 'topk': 50, 'max_new_tokens': 48, 'seed': 13}
+2026-11-30 12:49:02,583 INFO singback.decode.run: wrote 500 rows to /home/gma89/sfuhome/nlpclass-1261-g-BigDataSmallTalk/project/runs/notes_test500/gen.jsonl

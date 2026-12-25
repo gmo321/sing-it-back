@@ -1,0 +1,24 @@
+{
+  "args": {
+    "system": "plain",
+    "subset": "test500",
+    "split": null,
+    "limit": null,
+    "method": "hf_beam",
+    "run_id": "plain_test500_prelim_hfbeam",
+    "adapter_dir": null,
+    "no_adapter": false,
+    "base": "Qwen/Qwen3-0.6B-Base",
+    "seed": null,
+    "config": null
+  },
+  "decode": {
+    "method": "hf_beam",
+    "constraints": false,
+    "alpha": null,
+    "beam": 8,
+    "topk": null,
+    "max_new_tokens": 48,
+    "seed": 13
+  }
+}

@@ -1,0 +1,32 @@
+# Same as default.yaml except train.max_len 160 -> 192, for the Note-lyric pair adapter (T-051).
+# Its prompts are the longest: 18 train and 1 dev examples are 161-175 tokens. max_len is only a length
+# check (batches are padded to their own longest example), so nothing else changes.
+paths:
+  data_dir: data
+  runs_dir: runs
+seed: 13
+train:
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+  lr: 2.0e-4
+  epochs: 3
+  batch_size: 16
+  grad_accum: 1
+  warmup_ratio: 0.03
+  weight_decay: 0.0
+  max_len: 192
+  eval_every: 200
+  save_every: 200
+decode:
+  beam: 8
+  topk: 50
+  alpha: 0.01
+  max_new_tokens: 48
+prompted:
+  temperature: 0.7
+  top_p: 0.8
+  top_k: 20
+  max_new_tokens: 64
+  load_in_4bit: true

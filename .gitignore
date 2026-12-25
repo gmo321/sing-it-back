@@ -1,0 +1,14 @@
+# Paths are relative to project/ (this file lives in project/).
+/data/
+/runs/
+/dist/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ipynb_checkpoints/
+.venv/
+*.safetensors
+*.bin
+*.pt
+*.npy
+*.zip

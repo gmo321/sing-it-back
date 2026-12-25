@@ -1,0 +1,26 @@
+{
+  "args": {
+    "system": "plain",
+    "subset": "dev200",
+    "split": null,
+    "limit": null,
+    "alpha": null,
+    "beam": null,
+    "topk": null,
+    "max_new_tokens": null,
+    "run_id": "plain_dev200",
+    "adapter_dir": null,
+    "no_adapter": false,
+    "base": "Qwen/Qwen3-0.6B-Base",
+    "config": null
+  },
+  "decode": {
+    "method": "beam",
+    "constraints": false,
+    "alpha": null,
+    "beam": 8,
+    "topk": 50,
+    "max_new_tokens": 48,
+    "seed": 13
+  }
+}
